@@ -896,7 +896,6 @@ do
   local servers = {
     -- clangd = {},
     -- gopls = {},
-    -- pyright = {},
     -- tsc = {},
     --
     -- Some languages (like rust) have entire language plugins that can be useful:
@@ -907,6 +906,7 @@ do
 
     jdtls = {}, -- Java language support
     marksman = {}, -- Markdown language support
+    pyright = {}, -- Python language support
     stylua = {}, -- Used to format Lua code
 
     -- Special Lua Config, as recommended by neovim help docs
