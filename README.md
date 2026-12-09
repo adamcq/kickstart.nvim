@@ -214,10 +214,13 @@ attach configuration instead of a launch through JDTLS.
 
 The existing `/home/opc/dev/graal-continuum` cache stays at
 `~/.cache/nvim/jdtls/workspace/graal-continuum`. Other checkouts use a basename
-and hash of their canonical root path. A session reuses one client per project;
-restarts reuse saved indexes and perform startup/change checks. Warmup on every
-file open is unnecessary. Caches and downloaded sources are recreated from this
-configuration and remain machine-local.
+and hash of their canonical root path. A session reuses one client per project.
+JDTLS reuses its saved indexes on restart. Neovim checks Gradle build scripts,
+properties, wrapper settings, and version catalogs when JDTLS starts, when you
+save one of these files, and when Neovim regains focus. If the files changed,
+Neovim asks JDTLS to refresh the Gradle model in the background. You can keep
+editing while Fidget shows the sync. JDTLS recompiles affected Java code
+incrementally. Caches and downloaded sources stay on the local machine.
 
 The maximum Java server heap is 2 GiB. `JDTLS_JVM_ARGS` can add JVM arguments or
 override that limit. On Linux, `lslocks` detects a workspace held by another
@@ -225,8 +228,8 @@ editor before launch; Eclipse also enforces its workspace lock. Close the other
 editor before using the same workspace. A leftover lock file alone is not a live
 lock. Never delete indexes while their server is running.
 
-After dependency changes or branch switches, use `:JavaWorkspaceRefresh` or
-`:JdtRestart` if automatic refresh has not caught up. Inspect quickfix and
+If diagnostics persist after the sync, use `:JavaWorkspaceRefresh` to request
+another refresh or `:JdtRestart` to restart the server. Inspect quickfix and
 `:JdtShowLogs` for classpath/compiler/processor failures; do not disable all
 annotation processing to hide them. Historical Continuum logs contained a
 `DocSnippetProcessor` error on a documentation `capture-isolate-id` attribute;

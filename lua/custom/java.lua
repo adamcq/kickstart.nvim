@@ -2,6 +2,7 @@
 local M = {}
 local workspaces = {}
 local continuum = '/home/opc/dev/graal-continuum'
+local gradle_build_files = { 'settings.gradle', 'settings.gradle.kts', 'build.gradle', 'build.gradle.kts' }
 local serial_gradle_import_roots = {
   ['/home/opc/dev/graalflow/dthreads'] = true,
 }
@@ -148,6 +149,87 @@ local function refresh(client, callback)
   end, 300000)
 end
 
+local function refresh_changed_gradle_inputs(client, state)
+  local root = client.config.root_dir
+  if not state.gradle_ready or vim.fs.root(root, gradle_build_files) ~= root or vim.fn.executable 'rg' ~= 1 then return end
+  if state.busy or state.refresh_callback then
+    state.gradle_check_pending = true
+    return
+  end
+  state.gradle_check_pending = nil
+  local workspace = M.workspace_dir(root)
+  local snapshot_path = workspace .. '/gradle-inputs'
+  -- Scan off the UI thread. Ignore generated Gradle files inside build output and caches.
+  vim.system(
+    {
+      'rg',
+      '--files',
+      '--null',
+      '--hidden',
+      '--no-config',
+      '--glob=*.gradle',
+      '--glob=*.gradle.kts',
+      '--glob=gradle.properties',
+      '--glob=gradle-wrapper.properties',
+      '--glob=*.versions.toml',
+      '--glob=**/gradle/**/*.toml',
+      '--glob=!**/.git/**',
+      '--glob=!**/.gradle/**',
+      '--glob=!**/build/**',
+    },
+    { cwd = root },
+    vim.schedule_wrap(function(result)
+      if result.code ~= 0 or client:is_stopped() then return end
+      local paths = vim.split(result.stdout, '\0', { plain = true, trimempty = true })
+      table.sort(paths)
+      local inputs = {}
+      for _, path in ipairs(paths) do
+        local stat = vim.uv.fs_stat(root .. '/' .. path)
+        -- Retry on the next open if a build file disappeared during the scan.
+        if not stat then return end
+        inputs[#inputs + 1] = { path, stat.size, stat.mtime.sec, stat.mtime.nsec, stat.ctime.sec, stat.ctime.nsec }
+      end
+      local fingerprint = vim.fn.sha256(vim.json.encode(inputs))
+      local read_ok, previous = pcall(vim.fn.readfile, snapshot_path)
+      if read_ok and previous[1] == fingerprint then return end
+      if state.busy or state.refresh_callback then
+        state.gradle_check_pending = true
+        return
+      end
+
+      local function save_snapshot()
+        local ok, written = pcall(vim.fn.writefile, { fingerprint }, snapshot_path)
+        if not ok or written ~= 0 then notify('Could not save the Gradle input snapshot.', vim.log.levels.WARN) end
+      end
+
+      if not read_ok and not state.had_workspace then
+        -- JDTLS already imported a new workspace during startup.
+        save_snapshot()
+        return
+      end
+
+      state.status = 'Refreshing changed Gradle build inputs'
+      refresh(client, function(err)
+        if err or state.refresh_result == 'ERROR' then
+          state.status = err and ('Gradle refresh failed: ' .. err.message) or 'Gradle refresh failed. Check :JdtShowLogs.'
+          notify(state.status, vim.log.levels.WARN)
+          return
+        end
+        save_snapshot()
+        -- A classpath update can leave diagnostics from before the sync in open buffers.
+        for buf in pairs(client.attached_buffers) do
+          if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == 'java' and vim.bo[buf].buftype == '' then
+            client:request('workspace/executeCommand', {
+              command = 'java.project.refreshDiagnostics',
+              arguments = { vim.uri_from_bufnr(buf), vim.NIL, false, true },
+            }, function() end, buf)
+          end
+        end
+      end)
+    end)
+  )
+end
+
 function M.warmup()
   local client = current_client()
   if not client then return end
@@ -183,6 +265,7 @@ function M.warmup()
         vim.fn.setqflist({}, 'r', { title = 'Java workspace build errors', items = vim.diagnostic.toqflist(diagnostics) })
         if #diagnostics > 0 then vim.cmd.copen() end
       end
+      if state.gradle_check_pending then refresh_changed_gradle_inputs(client, state) end
     end)
   end)
 end
@@ -254,8 +337,9 @@ function M.setup()
       )
     end
   end, { desc = 'Refresh the Java workspace build configuration' })
+  local group = vim.api.nvim_create_augroup('custom-java', { clear = true })
   vim.api.nvim_create_autocmd('LspAttach', {
-    group = vim.api.nvim_create_augroup('custom-java', { clear = true }),
+    group = group,
     callback = function(event)
       local client = vim.lsp.get_client_by_id(event.data.client_id)
       if not client or client.name ~= 'jdtls' then return end
@@ -270,6 +354,20 @@ function M.setup()
       map('x', '<leader>jc', function() jdtls.extract_constant { visual = true } end, 'Extract constant')
       map('x', '<leader>jm', function() jdtls.extract_method { visual = true } end, 'Extract method')
     end,
+  })
+  local function check_gradle_inputs(event)
+    local path = event.event == 'BufWritePost' and (vim.uv.fs_realpath(event.file) or vim.fn.fnamemodify(event.file, ':p'))
+    for _, client in ipairs(vim.lsp.get_clients { name = 'jdtls' }) do
+      local root = client.config.root_dir
+      local state = workspaces[root]
+      if state and (not path or vim.startswith(path, root .. '/')) then refresh_changed_gradle_inputs(client, state) end
+    end
+  end
+  vim.api.nvim_create_autocmd('FocusGained', { group = group, callback = check_gradle_inputs })
+  vim.api.nvim_create_autocmd('BufWritePost', {
+    group = group,
+    pattern = { '*.gradle', '*.gradle.kts', 'gradle.properties', 'gradle-wrapper.properties', '*.versions.toml', '*/gradle/*.toml' },
+    callback = check_gradle_inputs,
   })
 
   return {
@@ -299,7 +397,12 @@ function M.setup()
       end
       -- JDTLS starts importing during initialize, before didChangeConfiguration.
       config.init_options.settings = config.settings
-      workspaces[config.root_dir] = { jdk = jdk, gradle = gradle, status = 'Starting; watch Fidget for import and indexing progress' }
+      workspaces[config.root_dir] = {
+        jdk = jdk,
+        gradle = gradle,
+        had_workspace = vim.uv.fs_stat(workspace .. '/.metadata') ~= nil,
+        status = 'Starting; watch Fidget for import and indexing progress',
+      }
       if not vim.uv.fs_stat(jdk.sources) then
         vim.schedule(function() notify('JDK src.zip is missing; JDK navigation will use decompiled contents.', vim.log.levels.WARN) end)
       end
@@ -333,7 +436,12 @@ function M.setup()
             state.refresh_callback = nil
             state.refresh_result = result.message
             callback(result.type == 'Error' and { message = result.message } or nil)
+            if result.type == 'ProjectStatus' and state.gradle_check_pending then refresh_changed_gradle_inputs(client, state) end
           end
+        end
+        if result.type == 'ServiceReady' then
+          state.gradle_ready = true
+          refresh_changed_gradle_inputs(client, state)
         end
         if result.type == 'Error' then notify(result.message, vim.log.levels.ERROR) end
       end,
@@ -343,6 +451,8 @@ function M.setup()
       local state = client and workspaces[client.config.root_dir]
       if state then
         state.busy = false
+        state.gradle_ready = nil
+        state.gradle_check_pending = nil
         state.status = 'Server stopped'
         if state.refresh_callback then
           local callback = state.refresh_callback
